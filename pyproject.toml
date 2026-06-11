@@ -1,0 +1,16 @@
+[project]
+name = "scarfbench-kaggle"
+version = "0.1.0"
+description = "Kaggle DinD benchmark image for Scarfbench framework migration evaluation"
+requires-python = ">=3.12"
+dependencies = [
+    "harbor",
+    "kaggle-benchmarks",
+    "litellm>=1.83.14",
+    "pyyaml>=6.0.2",
+]
+
+[tool.uv.sources]
+# Install harbor from the local source tree so the Dockerfile can copy
+# the repo and install it in one step.
+harbor = { path = "../", editable = true }
