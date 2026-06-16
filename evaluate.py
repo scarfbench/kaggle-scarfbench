@@ -208,7 +208,7 @@ def _build_agent_env(agent_name: str = "") -> dict[str, str]:
             if direct_anthropic_key:
                 env["ANTHROPIC_API_KEY"] = direct_anthropic_key
             elif MODEL_PROXY_API_KEY:
-                env["ANTHROPIC_API_KEY"] = "${MODEL_PROXY_API_KEY}"
+                env["ANTHROPIC_API_KEY"] = MODEL_PROXY_API_KEY
 
             if direct_anthropic_url:
                 env["ANTHROPIC_BASE_URL"] = direct_anthropic_url
@@ -227,7 +227,7 @@ def _build_agent_env(agent_name: str = "") -> dict[str, str]:
             # but _extra_env wins the merge, so setting them here would
             # override the gateway URL back to the proxy.
             if MODEL_PROXY_API_KEY:
-                env["ANTHROPIC_API_KEY"] = "${MODEL_PROXY_API_KEY}"
+                env["ANTHROPIC_API_KEY"] = MODEL_PROXY_API_KEY
             elif direct_anthropic_key:
                 env["ANTHROPIC_API_KEY"] = direct_anthropic_key
                 if direct_anthropic_url:
@@ -239,7 +239,7 @@ def _build_agent_env(agent_name: str = "") -> dict[str, str]:
         if direct_api_key:
             env["OPENAI_API_KEY"] = direct_api_key
         elif MODEL_PROXY_API_KEY:
-            env["OPENAI_API_KEY"] = "${MODEL_PROXY_API_KEY}"
+            env["OPENAI_API_KEY"] = MODEL_PROXY_API_KEY
 
         if direct_base_url:
             env["OPENAI_BASE_URL"] = direct_base_url
@@ -405,6 +405,75 @@ async def _run_trial(
         verifier=verifier_config,
     )
 
+    # Debug: print the effective agent env vars and test Model Proxy connectivity.
+    # Use sys.stdout.flush() after each print — Python buffers stdout when
+    # not connected to a tty (e.g. inside Docker), so prints may never appear.
+    if MODEL_PROXY_URL:
+        print(f"[evaluate] Agent: {effective_agent}, Model: {model_name}", flush=True)
+        for k, v in sorted(agent_env.items()):
+            # Mask API keys for security.
+            if "KEY" in k or "TOKEN" in k:
+                display = v[:8] + "..." if len(v) > 8 else v
+            else:
+                display = v
+            print(f"[evaluate]   {k}={display}", flush=True)
+
+        # Test Model Proxy connectivity with a simple chat completion.
+        try:
+            import requests
+
+            openai_url = f"{MODEL_PROXY_URL}/openapi"
+            print(f"[evaluate] Testing Model Proxy at: {openai_url}", flush=True)
+            resp = requests.post(
+                f"{openai_url}/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {MODEL_PROXY_API_KEY}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": LLM_DEFAULT,
+                    "messages": [{"role": "user", "content": "Say hello in one word."}],
+                    "max_tokens": 16,
+                },
+                timeout=30,
+            )
+            print(
+                f"[evaluate] Model Proxy test response: {resp.status_code}",
+                flush=True,
+            )
+            if resp.status_code == 200:
+                body = resp.json()
+                content = (
+                    body.get("choices", [{}])[0].get("message", {}).get("content", "")
+                )
+                print(
+                    f"[evaluate] Model Proxy test OK: {content.strip()[:100]}",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"[evaluate] Model Proxy test FAILED: {resp.text[:500]}", flush=True
+                )
+        except Exception as exc:
+            print(f"[evaluate] Model Proxy test error: {exc}", flush=True)
+
+        # Fetch the request log from Model Proxy for this API key.
+        try:
+            log_url = f"{MODEL_PROXY_URL}/logs/latest"
+            log_resp = requests.get(
+                log_url,
+                headers={"Authorization": f"Bearer {MODEL_PROXY_API_KEY}"},
+                timeout=10,
+            )
+            print(
+                f"[evaluate] Model Proxy log status: {log_resp.status_code}",
+                flush=True,
+            )
+            if log_resp.status_code == 200:
+                print(f"[evaluate] Model Proxy log: {log_resp.text[:1000]}", flush=True)
+        except Exception as exc:
+            print(f"[evaluate] Model Proxy log error: {exc}", flush=True)
+
     # Create and run the trial
     trial = await Trial.create(trial_config)
     result = await trial.run()
@@ -457,7 +526,7 @@ if __name__ == "__main__":
         )
         sys.exit(1)
 
-    print(f"[evaluate] Running scarfbench task: {TASK_IDENTIFIER}")
+    print(f"[evaluate] Running scarfbench task: {TASK_IDENTIFIER}", flush=True)
 
     try:
         # The kaggle-benchmarks SDK's Task.run() only writes the .run.json
@@ -469,4 +538,4 @@ if __name__ == "__main__":
         print("[evaluate] Task failed with exception:", file=sys.stderr)
         raise
 
-    print("[evaluate] Done. Check /kaggle/working for output files.")
+    print("[evaluate] Done. Check /kaggle/working for output files.", flush=True)

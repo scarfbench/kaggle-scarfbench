@@ -92,4 +92,4 @@ fi
 #   MODEL_PROXY_URL    - Kaggle Model Proxy URL (set automatically on Kaggle)
 # ---------------------------------------------------------------------------
 cd /app
-uv run /app/evaluate.py
+PYTHONUNBUFFERED=1 uv run /app/evaluate.py
