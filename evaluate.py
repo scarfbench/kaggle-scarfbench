@@ -77,6 +77,7 @@ AGENT_NAME = os.environ.get("AGENT_NAME", "")
 MODEL_PROXY_URL = os.environ.get("MODEL_PROXY_URL", "")
 MODEL_PROXY_API_KEY = os.environ.get("MODEL_PROXY_API_KEY", "")
 LLM_DEFAULT = os.environ.get("LLM_DEFAULT", "google/gemini-3-flash-preview")
+DEBUG = os.environ.get("DEBUG", "").lower() == "true"
 
 
 # ---------------------------------------------------------------------------
@@ -302,6 +303,29 @@ def _parse_frameworks_from_task(task_identifier: str) -> dict[str, str]:
     return kwargs
 
 
+def _print_model_proxy_log() -> None:
+    """Fetch and print the latest request log from the Kaggle Model Proxy."""
+    if not MODEL_PROXY_URL:
+        return
+    try:
+        import requests
+
+        log_url = f"{MODEL_PROXY_URL}/logs/latest"
+        log_resp = requests.get(
+            log_url,
+            headers={"Authorization": f"Bearer {MODEL_PROXY_API_KEY}"},
+            timeout=10,
+        )
+        print(
+            f"[evaluate] Model Proxy log status: {log_resp.status_code}",
+            flush=True,
+        )
+        if log_resp.status_code == 200:
+            print(f"[evaluate] Model Proxy log: {log_resp.text}", flush=True)
+    except Exception as exc:
+        print(f"[evaluate] Model Proxy log error: {exc}", flush=True)
+
+
 def _rewards_to_score(rewards: dict[str, float | int] | None) -> float:
     """Convert verifier rewards dict to a single 0-1 score.
 
@@ -408,7 +432,7 @@ async def _run_trial(
     # Debug: print the effective agent env vars and test Model Proxy connectivity.
     # Use sys.stdout.flush() after each print — Python buffers stdout when
     # not connected to a tty (e.g. inside Docker), so prints may never appear.
-    if MODEL_PROXY_URL:
+    if MODEL_PROXY_URL and DEBUG:
         print(f"[evaluate] Agent: {effective_agent}, Model: {model_name}", flush=True)
         for k, v in sorted(agent_env.items()):
             # Mask API keys for security.
@@ -457,26 +481,17 @@ async def _run_trial(
         except Exception as exc:
             print(f"[evaluate] Model Proxy test error: {exc}", flush=True)
 
-        # Fetch the request log from Model Proxy for this API key.
-        try:
-            log_url = f"{MODEL_PROXY_URL}/logs/latest"
-            log_resp = requests.get(
-                log_url,
-                headers={"Authorization": f"Bearer {MODEL_PROXY_API_KEY}"},
-                timeout=10,
-            )
-            print(
-                f"[evaluate] Model Proxy log status: {log_resp.status_code}",
-                flush=True,
-            )
-            if log_resp.status_code == 200:
-                print(f"[evaluate] Model Proxy log: {log_resp.text[:1000]}", flush=True)
-        except Exception as exc:
-            print(f"[evaluate] Model Proxy log error: {exc}", flush=True)
+    if DEBUG:
+        print("Pre trial model proxy logs")
+        _print_model_proxy_log()
 
     # Create and run the trial
     trial = await Trial.create(trial_config)
     result = await trial.run()
+
+    if DEBUG:
+        print("Post trial model proxy logs")
+        _print_model_proxy_log()
 
     rewards = result.verifier_result.rewards if result.verifier_result else None
     score = _rewards_to_score(rewards)
@@ -504,6 +519,8 @@ def scarfbench_task() -> dict:
     os.chdir("/kaggle/working")
 
     verifier_result, rewards, score = asyncio.run(_run_trial(TASK_IDENTIFIER))
+
+
 
     return {
         "task_identifier": TASK_IDENTIFIER,
