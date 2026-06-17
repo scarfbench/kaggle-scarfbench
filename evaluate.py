@@ -79,6 +79,19 @@ MODEL_PROXY_API_KEY = os.environ.get("MODEL_PROXY_API_KEY", "")
 LLM_DEFAULT = os.environ.get("LLM_DEFAULT", "google/gemini-3-flash-preview")
 DEBUG = os.environ.get("DEBUG", "").lower() == "true"
 
+# Cap the verifier timeout.  Scarfbench task.toml sets [verifier] timeout_sec
+# to 1800s, but real verifications finish in ~75-230s.  A no-op or incomplete
+# migration (e.g. an agent that quits without writing changes) makes the
+# compile/deploy/health check hang for the full duration, wasting ~20 min per
+# trial.  Cap it so those fail fast.  Set VERIFIER_TIMEOUT_SEC=0 to disable.
+VERIFIER_TIMEOUT_SEC = float(os.environ.get("VERIFIER_TIMEOUT_SEC", "600"))
+
+# Override the agent timeout.  Slow per-turn models (e.g. gemini-3-flash via
+# the Model Proxy takes ~2 min/turn) can run out of time mid-migration even
+# though they're making real progress.  Default 1800s gives a full migration
+# room to finish.  Set AGENT_TIMEOUT_SEC=0 to fall back to the task default.
+AGENT_TIMEOUT_SEC = float(os.environ.get("AGENT_TIMEOUT_SEC", "1800"))
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -420,7 +433,9 @@ async def _run_trial(
         delete=True,
     )
 
-    verifier_config = VerifierConfig()
+    verifier_config = VerifierConfig(
+        override_timeout_sec=VERIFIER_TIMEOUT_SEC or None,
+    )
 
     trial_config = TrialConfig(
         task=task_config,
@@ -432,7 +447,7 @@ async def _run_trial(
     # Debug: print the effective agent env vars and test Model Proxy connectivity.
     # Use sys.stdout.flush() after each print — Python buffers stdout when
     # not connected to a tty (e.g. inside Docker), so prints may never appear.
-    if MODEL_PROXY_URL and DEBUG:
+    if MODEL_PROXY_URL:
         print(f"[evaluate] Agent: {effective_agent}, Model: {model_name}", flush=True)
         for k, v in sorted(agent_env.items()):
             # Mask API keys for security.
@@ -519,8 +534,6 @@ def scarfbench_task() -> dict:
     os.chdir("/kaggle/working")
 
     verifier_result, rewards, score = asyncio.run(_run_trial(TASK_IDENTIFIER))
-
-
 
     return {
         "task_identifier": TASK_IDENTIFIER,

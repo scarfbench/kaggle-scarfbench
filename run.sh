@@ -25,21 +25,41 @@ AGENT_NAME="${3:-}"
 OUTPUT_DIR="${OUTPUT_DIR:-./outputs}"
 ENV_FILE=".env"
 
-# Build the image if it doesn't exist.
-if ! docker image inspect "$IMAGE_NAME" &>/dev/null; then
+# Build the harbor wheel and refresh the copy the Dockerfile bundles.
+# Always rebuild so source changes (e.g. streaming_proxy.mjs, which ships
+# inside the wheel) actually make it into the image — a stale wheel here was
+# the cause of "my proxy fix didn't take effect" bugs.  Set SKIP_WHEEL=1 to
+# reuse the existing kaggle/ wheel.
+if [ "${SKIP_WHEEL:-0}" != "1" ]; then
     echo "[run.sh] Building harbor wheel..."
     uv build --wheel
+    cp dist/harbor-0.9.0-py3-none-any.whl kaggle/harbor-0.9.0-py3-none-any.whl
+    echo "[run.sh] Refreshed kaggle/harbor-0.9.0-py3-none-any.whl"
+fi
+
+# Build the image.  Force a rebuild whenever the wheel was refreshed so the
+# new wheel/evaluate.py land in the image.  Set SKIP_BUILD=1 to reuse it.
+if [ "${SKIP_BUILD:-0}" != "1" ] || ! docker image inspect "$IMAGE_NAME" &>/dev/null; then
     echo "[run.sh] Building image $IMAGE_NAME..."
-    docker build -t "$IMAGE_NAME" -f kaggle/Dockerfile .
+    docker build -t "$IMAGE_NAME" kaggle/
 fi
 
 # Create output directory.
 mkdir -p "$OUTPUT_DIR"
 
-# Clean up any stale docker graph from a previous failed run.
+# Clean up any stale docker graph from a previous failed run.  The DinD
+# daemon writes these as root, so a plain rm may fail and leave a corrupted
+# overlay2 store behind — which surfaces later as dpkg "No such file or
+# directory" errors when building the inner task image.  Fall back to sudo and
+# abort if the directory can't be cleared, rather than reusing a bad graph.
 if [ -d ./docker-graph ]; then
     echo "[run.sh] Removing stale docker-graph directory..."
-    rm -rf ./docker-graph
+    rm -rf ./docker-graph 2>/dev/null || sudo rm -rf ./docker-graph
+    if [ -d ./docker-graph ]; then
+        echo "[run.sh] ERROR: could not remove ./docker-graph (root-owned?)." >&2
+        echo "[run.sh] Run: sudo rm -rf $(pwd)/docker-graph" >&2
+        exit 1
+    fi
 fi
 mkdir -p ./docker-graph
 
