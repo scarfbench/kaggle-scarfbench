@@ -1,0 +1,35 @@
+[run.sh] Building image scarfbench-kaggle...
+[run.sh] Removing leftover scarfbench-kaggle containers holding the graph volume...
+[run.sh] Recreating DinD graph volume scarfbench-docker-graph...
+[run.sh] Running task: address-book-spring-to-quarkus
+[run.sh] Output directory: ./outputs
+[entrypoint] Waiting for dockerd to start...
+[entrypoint] dockerd is ready.
+[entrypoint] Downloading scarfbench dataset from Kaggle...
+Dataset URL: https://www.kaggle.com/datasets/bridgetmcginn/scarfbench
+License(s): unknown
+Downloading scarfbench.zip to /tmp/scarfbench
+
+[entrypoint] Dataset ready at /app/dataset/scarfbench/
+[entrypoint] Starting proxy_shim on 0.0.0.0:8787 (full model: openai/gpt-oss-120b)...
+[entrypoint] proxy_shim is ready.
+[evaluate] Running scarfbench task: address-book-spring-to-quarkus
+================================================================================
+TASK: scarfbench: Run #1
+================================================================================
+[evaluate] Routing opencode through proxy_shim at http://host.docker.internal:8787
+[evaluate] Added compose override for host.docker.internal->host-gateway: /tmp/shim-hosts-scalphtc.yaml
+[evaluate] Agent: opencode, Model: openai/openai/gpt-oss-120b
+[evaluate]   ANTHROPIC_API_KEY=kaggle:C...
+[evaluate]   ANTHROPIC_BASE_URL=http://host.docker.internal:8787/anthropic
+[evaluate]   LLM_DEFAULT=openai/gpt-oss-120b
+[evaluate]   MODEL_PROXY_API_KEY=kaggle:C...
+[evaluate]   MODEL_PROXY_URL=https://mp-staging.kaggle.net/models
+[evaluate]   OPENAI_API_KEY=kaggle:C...
+[evaluate]   OPENAI_BASE_URL=http://host.docker.internal:8787/openapi
+[evaluate] Testing Model Proxy at: https://mp-staging.kaggle.net/models/openapi
+[evaluate] Model Proxy test response: 429
+[evaluate] Model Proxy test FAILED: {
+  "message": "The model is currently experiencing heavy load. Try again later.",
+  "type": "rate_limit_error"
+}

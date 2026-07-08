@@ -50,6 +50,7 @@ Using a custom agent:
 import asyncio
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 import kaggle_benchmarks as kbench
@@ -78,6 +79,22 @@ MODEL_PROXY_URL = os.environ.get("MODEL_PROXY_URL", "")
 MODEL_PROXY_API_KEY = os.environ.get("MODEL_PROXY_API_KEY", "")
 LLM_DEFAULT = os.environ.get("LLM_DEFAULT", "google/gemini-3-flash-preview")
 DEBUG = os.environ.get("DEBUG", "").lower() == "true"
+
+# Model-Proxy interposer (proxy_shim.py).  When enabled, Claude Code and codex
+# are routed through the shim running in the OUTER container instead of talking
+# to the Model Proxy directly.  
+#   - /anthropic: hoist an in-array role:system message to the top-level field
+#     (fixes Claude Code's "400 failed to convert message").
+#   - /openapi:  re-inject the provider prefix codex strips (fixes the 503 on a
+#     bare model name).
+# The agent runs in the INNER task container, so it reaches the outer-container
+# shim via the docker bridge gateway, published to the task container as
+# ``host.docker.internal`` by an extra compose override (see _shim_compose_override).
+# Set USE_PROXY_SHIM=0 to disable once the proxy/harbor are fixed upstream.
+USE_PROXY_SHIM = os.environ.get("USE_PROXY_SHIM", "1") != "0"
+SHIM_PORT = os.environ.get("SHIM_PORT", "8787")
+# The hostname the INNER task container uses to reach the outer container.
+SHIM_HOST = os.environ.get("SHIM_HOST", "host.docker.internal")
 
 # Cap the verifier timeout.  Scarfbench task.toml sets [verifier] timeout_sec
 # to 1800s, but real verifications finish in ~75-230s.  A no-op or incomplete
@@ -124,157 +141,198 @@ _OPENCODE_AGENTS = {
     "opencode-scarfbench",
 }
 
+_CODEX_AGENTS = {
+    "codex",
+}
+
+
+def _shim_applies(agent_name: str) -> bool:
+    """Whether this agent should be routed through proxy_shim.
+
+    - Claude Code: Anthropic in-array-system 400 + integer-schema 400 workarounds.
+    - codex: bare-model 503 workaround.
+    - opencode: gemini thought_signature capture/restore + de-stream (choices
+      fix) + min-tokens floor on /chat/completions.  These make tool-using and
+      thinking models work through the proxy that 0.15's base OpenCode no longer
+      handles (it dropped the openai-compatible rewrite + streaming proxy).
+
+    Everything else talks to the proxy directly.  Requires the proxy + shim on.
+    """
+    return (
+        USE_PROXY_SHIM
+        and bool(MODEL_PROXY_URL)
+        and agent_name in (_CLAUDE_AGENTS | _CODEX_AGENTS | _OPENCODE_AGENTS)
+    )
+
+
+def _shim_base_url() -> str:
+    """Base URL the inner task container uses to reach the outer-container shim."""
+    return f"http://{SHIM_HOST}:{SHIM_PORT}"
+
+
+def _write_shim_compose_override() -> Path:
+    """Write a docker-compose override mapping SHIM_HOST -> host-gateway.
+
+    The agent runs in the inner task container, whose ``127.0.0.1`` is not the
+    outer container's.  ``host-gateway`` is docker's built-in alias for the
+    bridge gateway, i.e. the outer container where the shim binds
+    ``0.0.0.0:$SHIM_PORT``.  Adding it via ``extra_hosts`` on the ``main``
+    service lets the agent resolve ``host.docker.internal`` to the shim without
+    hard-coding the bridge IP.
+
+    Harbor merges this file after the build/prebuilt compose (see
+    ``DockerEnvironment._docker_compose_paths``); ``extra_hosts`` is additive,
+    so it does not disturb task-authored networking.  Returns the file path to
+    pass in ``EnvironmentConfig.extra_docker_compose``.
+    """
+    override = (
+        "services:\n"
+        "  main:\n"
+        "    extra_hosts:\n"
+        f'      - "{SHIM_HOST}:host-gateway"\n'
+    )
+    fd, path = tempfile.mkstemp(prefix="shim-hosts-", suffix=".yaml")
+    with os.fdopen(fd, "w") as f:
+        f.write(override)
+    return Path(path)
+
 
 def _build_model_name(agent_name: str = "") -> str:
     """Build the model name in the format expected by the agent.
 
     ``LLM_DEFAULT`` includes the original provider prefix (e.g.
     ``anthropic/claude-haiku-4-5``, ``google/gemini-3-flash-preview``).
-    We transform it based on the agent type:
+    The Kaggle Model Proxy requires the FULL ``provider/model`` name in the
+    ``model`` field of every request — on both its endpoints:
 
-    - **Claude-based agents with Anthropic models**: Strip the
-      ``anthropic/`` provider prefix.  The Anthropic endpoint expects
-      a standard model ID like ``claude-haiku-4-5@20251001``.
+    - ``/anthropic`` (Anthropic protocol) — verified: ``google/gemini-3-flash-preview``
+      returns 200, a bare model id 503s.
+    - ``/openapi`` (OpenAI protocol) — same: full name 200, bare name 503s.
 
-    - **Claude-based agents with non-Anthropic models**: Keep the full
-      ``provider/model`` name.  These route through the OpenAI endpoint
-      which requires the full format.
+    We transform ``LLM_DEFAULT`` per agent so the string the agent ultimately
+    puts in the request body is the full ``provider/model``:
 
-    - **OpenCode-based agents**: Rewrite to ``openai-compatible/<provider/model>``
-      when using the Model Proxy.  The Kaggle Model Proxy requires the full
-      ``provider/model`` format (e.g. ``zai/glm-5``) in the ``model`` field
-      of API requests.  By passing ``openai-compatible/zai/glm-5``, opencode
-      splits on the first ``/`` and registers ``zai/glm-5`` as the model ID
-      in its config — so that's what gets sent in the API request body.
+    - **Claude-based agents**: keep the full ``provider/model``.  Claude Code
+      sends ``ANTHROPIC_MODEL`` verbatim when ``ANTHROPIC_BASE_URL`` is set
+      (a custom base URL), so the proxy receives the full name.
+
+    - **OpenCode-based agents**: rewrite to ``openai/<provider/model>``.
+      opencode splits on the first ``/`` → provider ``openai`` (so it forwards
+      ``OPENAI_API_KEY`` + ``OPENAI_BASE_URL`` and reads the base URL from its
+      provider options) and model id ``<provider/model>`` — the full name the
+      proxy needs in the request body.
+
+    - **Codex agents**: keep the full ``provider/model``.  NOTE: codex strips
+      the model to its bare name (``split("/")[-1]``) before sending, so the
+      proxy will 503 for provider-prefixed models.  Codex therefore only works
+      against the proxy for models whose bare id the proxy accepts; this can't
+      be fixed from here (needs a harbor-side change).
 
     - **Other agents**: Pass ``LLM_DEFAULT`` through as-is.
     """
-    provider = LLM_DEFAULT.split("/", 1)[0] if "/" in LLM_DEFAULT else ""
-
-    # Claude-based agents with Anthropic models: strip provider prefix.
-    # The Anthropic endpoint expects standard Anthropic model IDs.
-    if agent_name in _CLAUDE_AGENTS and provider == "anthropic":
-        if "/" in LLM_DEFAULT:
-            return LLM_DEFAULT.split("/", 1)[-1]
-        return LLM_DEFAULT
-
-    # Claude-based agents with non-Anthropic models via Model Proxy: keep
-    # the full provider/model name.  They go through the OpenAI endpoint
-    # which requires the full format (same as opencode agents).
-    if agent_name in _CLAUDE_AGENTS and MODEL_PROXY_URL:
-        return LLM_DEFAULT
-
-    # OpenCode-based agents with Model Proxy: use openai-compatible/ prefix
-    # with the FULL provider/model name.  The Kaggle Model Proxy requires
-    # "provider/model" (e.g. "zai/glm-5") — if we strip the provider prefix,
-    # the proxy returns 503 "Service Unavailable".  By keeping the full name
-    # as the model_id, opencode sends it as-is in the API request body.
+    # OpenCode-based agents with Model Proxy: use the openai/ provider prefix
+    # with the FULL provider/model name as the model id.  opencode splits on
+    # the first "/", registers provider "openai" (forwarding OPENAI_* creds and
+    # the OPENAI_BASE_URL into its provider options), and sends the remaining
+    # "provider/model" as the model id — which is what the proxy requires.
     if agent_name in _OPENCODE_AGENTS and MODEL_PROXY_URL:
-        return f"openai-compatible/{LLM_DEFAULT}"
+        return f"openai/{LLM_DEFAULT}"
 
+    # Claude- and codex-based agents (and everything else) keep the full
+    # provider/model name.  The proxy needs it verbatim on both endpoints.
     return LLM_DEFAULT
 
 
 def _build_agent_env(agent_name: str = "") -> dict[str, str]:
     """Build environment variables to pass to the agent.
 
-    The Kaggle Model Proxy has two endpoints:
+    The Kaggle Model Proxy exposes the same set of models on two
+    protocol endpoints, both of which want the FULL ``provider/model`` name
+    in the request body:
 
-    - ``/models/anthropic/`` — Anthropic-protocol endpoint (x-api-key
-      header, /v1/messages).  Only supports Anthropic models.
-    - ``/models/openapi/`` — OpenAI-protocol endpoint (Bearer auth,
-      /chat/completions).  Supports all models (Anthropic, Google,
-      DeepSeek, etc.) via OpenAI-compatible routing.
+    - ``{MODEL_PROXY_URL}/anthropic`` — Anthropic protocol (x-api-key,
+      /v1/messages).  Used by Claude Code (``ANTHROPIC_API_KEY`` +
+      ``ANTHROPIC_BASE_URL``).
+    - ``{MODEL_PROXY_URL}/openapi`` — OpenAI protocol (Bearer auth,
+      /chat/completions).  Used by codex and opencode (``OPENAI_API_KEY`` +
+      ``OPENAI_BASE_URL``).
 
-    **Claude-based agents** (claude-code, claude-code-skills,
-    scarfbench-solution) with Anthropic models use ``ANTHROPIC_API_KEY`` +
-    ``ANTHROPIC_BASE_URL`` pointing to the Anthropic endpoint.  With
-    non-Anthropic models, they use ``OPENAI_API_KEY`` + ``OPENAI_BASE_URL``
-    pointing to the OpenAI endpoint — Claude Code supports both protocols.
+    We derive BOTH credential families from the single Model Proxy key/URL so
+    that whichever agent runs (claude-code, codex, opencode, …) finds the
+    variable names it expects.  This mirrors the ``.env`` proxy credentials
+    onto the standard ``ANTHROPIC_*`` / ``OPENAI_*`` names.
 
-    **All other agents** use ``OPENAI_API_KEY`` + ``OPENAI_BASE_URL``
-    pointing to the OpenAI endpoint, regardless of the model's provider
-    prefix.  The proxy routes to the correct upstream based on the model
-    name (e.g. ``anthropic/claude-haiku-4-5``, ``google/gemini-3-flash-preview``,
-    ``zai/glm-5`` all work through the OpenAI endpoint).
+    Because several harbor-new agents read the orchestrator's ``os.environ``
+    directly rather than only ``AgentConfig.env`` (e.g. opencode reads keys
+    from ``os.environ``; claude_code reads ``ANTHROPIC_BASE_URL`` from
+    ``os.environ``), we ALSO write the derived values back into ``os.environ``
+    — not just the returned dict.
 
-    Direct API key / base URL env vars take priority over Model Proxy
-    credentials, allowing local testing with your own key.
+    Direct API key / base URL env vars already present in the environment take
+    priority over the Model Proxy, allowing local testing with your own key.
     """
     env: dict[str, str] = {}
     provider = LLM_DEFAULT.split("/", 1)[0] if "/" in LLM_DEFAULT else ""
 
-    # Determine the Model Proxy base URLs (if available).
-    proxy_openai_url = f"{MODEL_PROXY_URL}/openapi" if MODEL_PROXY_URL else ""
-    proxy_anthropic_url = f"{MODEL_PROXY_URL}/anthropic" if MODEL_PROXY_URL else ""
+    # Model Proxy base URLs (if the proxy is configured).  When the interposer
+    # is active for this agent, point its base URLs at the shim (running in the
+    # outer container, reached via SHIM_HOST) instead of the proxy directly.
+    # The shim forwards to {MODEL_PROXY_URL}{path} after applying its per-path
+    # transform; both transforms are no-op-safe, so routing both protocol
+    # families through it is harmless even for agents that use only one.
+    if _shim_applies(agent_name):
+        proxy_base = _shim_base_url()
+        print(
+            f"[evaluate] Routing {agent_name} through proxy_shim at {proxy_base}",
+            flush=True,
+        )
+    else:
+        proxy_base = MODEL_PROXY_URL
+    proxy_openai_url = f"{proxy_base}/openapi" if MODEL_PROXY_URL else ""
+    proxy_anthropic_url = f"{proxy_base}/anthropic" if MODEL_PROXY_URL else ""
 
-    # Direct env vars take priority over Model Proxy.
-    direct_api_key = os.environ.get("OPENAI_API_KEY")
-    direct_base_url = os.environ.get("OPENAI_BASE_URL")
+    # Direct env vars (set by the user for local testing) take priority.
+    direct_openai_key = os.environ.get("OPENAI_API_KEY")
+    direct_openai_url = os.environ.get("OPENAI_BASE_URL")
     direct_anthropic_key = os.environ.get("ANTHROPIC_API_KEY")
     direct_anthropic_url = os.environ.get("ANTHROPIC_BASE_URL")
     direct_gemini_key = os.environ.get("GEMINI_API_KEY")
 
-    if agent_name in _CLAUDE_AGENTS:
-        if provider == "anthropic":
-            # Claude agents with Anthropic models use the Anthropic-protocol
-            # endpoint for native protocol support.
-            if direct_anthropic_key:
-                env["ANTHROPIC_API_KEY"] = direct_anthropic_key
-            elif MODEL_PROXY_API_KEY:
-                env["ANTHROPIC_API_KEY"] = MODEL_PROXY_API_KEY
+    # --- Anthropic-protocol credentials (Claude Code) ---
+    anthropic_key = direct_anthropic_key or MODEL_PROXY_API_KEY
+    anthropic_url = direct_anthropic_url or proxy_anthropic_url
+    if anthropic_key:
+        env["ANTHROPIC_API_KEY"] = anthropic_key
+    if anthropic_url:
+        env["ANTHROPIC_BASE_URL"] = anthropic_url
 
-            if direct_anthropic_url:
-                env["ANTHROPIC_BASE_URL"] = direct_anthropic_url
-            elif proxy_anthropic_url:
-                env["ANTHROPIC_BASE_URL"] = proxy_anthropic_url
-        else:
-            # Claude agents with non-Anthropic models via the Kaggle Model
-            # Proxy.  claude_code.py starts a local Model Gateway that speaks
-            # both Anthropic and OpenAI protocols and routes through
-            # kaggle_benchmarks.llm.  We just need to pass the proxy env vars
-            # so claude_code.py can detect the Kaggle environment and start
-            # the gateway.  The gateway handles protocol translation internally.
-            #
-            # Do NOT set OPENAI_BASE_URL or ANTHROPIC_BASE_URL here —
-            # claude_code.py overrides them to point to localhost (the gateway),
-            # but _extra_env wins the merge, so setting them here would
-            # override the gateway URL back to the proxy.
-            if MODEL_PROXY_API_KEY:
-                env["ANTHROPIC_API_KEY"] = MODEL_PROXY_API_KEY
-            elif direct_anthropic_key:
-                env["ANTHROPIC_API_KEY"] = direct_anthropic_key
-                if direct_anthropic_url:
-                    env["ANTHROPIC_BASE_URL"] = direct_anthropic_url
-    else:
-        # All other agents use the OpenAI-protocol endpoint.
-        # The proxy routes to the correct upstream based on the model name,
-        # so any provider prefix works (anthropic/*, google/*, openai/*, etc.).
-        if direct_api_key:
-            env["OPENAI_API_KEY"] = direct_api_key
-        elif MODEL_PROXY_API_KEY:
-            env["OPENAI_API_KEY"] = MODEL_PROXY_API_KEY
+    # --- OpenAI-protocol credentials (codex, opencode) ---
+    openai_key = direct_openai_key or MODEL_PROXY_API_KEY
+    openai_url = direct_openai_url or proxy_openai_url
+    if openai_key:
+        env["OPENAI_API_KEY"] = openai_key
+    if openai_url:
+        env["OPENAI_BASE_URL"] = openai_url
 
-        if direct_base_url:
-            env["OPENAI_BASE_URL"] = direct_base_url
-        elif proxy_openai_url:
-            env["OPENAI_BASE_URL"] = proxy_openai_url
+    # Provider-specific native key: only when a direct key is available.
+    # Do NOT set this to the proxy key — native SDKs (e.g. gemini-cli) connect
+    # directly to the provider and cannot route through the proxy.
+    if provider == "google" and direct_gemini_key:
+        env["GEMINI_API_KEY"] = direct_gemini_key
 
-        # Set provider-specific keys only when there's a direct key available.
-        # Do NOT set provider keys to the proxy key — agents like gemini-cli
-        # use native SDKs that connect directly to the provider's API and
-        # cannot route through the proxy's OpenAI-compatible endpoint.
-        if provider == "google" and direct_gemini_key:
-            env["GEMINI_API_KEY"] = direct_gemini_key
-
-    # Also pass through the raw Kaggle env vars in case a custom agent
-    # needs them.
+    # Pass through the raw Kaggle env vars for custom agents that want them.
     if MODEL_PROXY_URL:
         env["MODEL_PROXY_URL"] = MODEL_PROXY_URL
     if MODEL_PROXY_API_KEY:
         env["MODEL_PROXY_API_KEY"] = MODEL_PROXY_API_KEY
     if LLM_DEFAULT:
         env["LLM_DEFAULT"] = LLM_DEFAULT
+
+    # Mirror the derived credentials into os.environ so agents that read the
+    # orchestrator's process environment directly (opencode's key forwarding,
+    # claude_code's ANTHROPIC_BASE_URL lookup) pick them up.  AgentConfig.env
+    # alone is not enough for those code paths.
+    os.environ.update(env)
 
     return env
 
@@ -382,18 +440,27 @@ async def _run_trial(
     model_name = _build_model_name(agent_name=effective_agent)
 
     # Warn about agent/model/proxy incompatibilities.
-    # The Model Proxy's OpenAI-compatible endpoint (/models/openapi/) supports
-    # ALL models but only speaks the OpenAI protocol.  Agents that use other
-    # protocols (Claude Code = Anthropic, Gemini CLI = Google) cannot use the
-    # OpenAI endpoint and must go through their native-protocol endpoints
-    # (/models/anthropic/, etc.) which may have limited model availability.
-    if MODEL_PROXY_URL and not os.environ.get("ANTHROPIC_API_KEY"):
-        if effective_agent == "gemini-cli":
+    if MODEL_PROXY_URL:
+        if effective_agent == "gemini-cli" and not os.environ.get("GEMINI_API_KEY"):
             print(
                 "WARNING: gemini-cli uses the Google SDK which cannot route through "
-                "the Model Proxy's OpenAI-compatible endpoint.  Either provide a direct "
-                "GEMINI_API_KEY or use an OpenCode-based agent (e.g. opencode-skills-v3) "
-                "with a google/* model.",
+                "the Model Proxy.  Either provide a direct GEMINI_API_KEY or use an "
+                "OpenCode-based agent (e.g. opencode-skills-v3) with a google/* model.",
+                file=sys.stderr,
+            )
+        # codex strips the model to its bare name before sending, but the proxy
+        # requires the full provider/model — so provider-prefixed models 503.
+        # The interposer re-injects the prefix, so only warn when it's inactive.
+        if (
+            effective_agent in _CODEX_AGENTS
+            and "/" in LLM_DEFAULT
+            and not _shim_applies(effective_agent)
+        ):
+            print(
+                f"WARNING: codex sends only the bare model id (stripping the "
+                f"'{LLM_DEFAULT.split('/', 1)[0]}/' prefix), but the Model Proxy "
+                "requires the full provider/model name.  This model will likely 503 "
+                "with codex; use claude-code or an OpenCode-based agent instead.",
                 file=sys.stderr,
             )
 
@@ -428,9 +495,22 @@ async def _run_trial(
             kwargs=framework_kwargs,
         )
 
+    # When routing an agent through the shim, publish the outer-container shim
+    # to the inner task container as SHIM_HOST via a compose override.
+    extra_compose: list[Path] = []
+    if _shim_applies(effective_agent) and SHIM_HOST == "host.docker.internal":
+        override_path = _write_shim_compose_override()
+        extra_compose.append(override_path)
+        print(
+            f"[evaluate] Added compose override for {SHIM_HOST}->host-gateway: "
+            f"{override_path}",
+            flush=True,
+        )
+
     environment_config = EnvironmentConfig(
         type="docker",
         delete=True,
+        extra_docker_compose=extra_compose,
     )
 
     verifier_config = VerifierConfig(

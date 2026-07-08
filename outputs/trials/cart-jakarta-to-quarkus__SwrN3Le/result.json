@@ -1,0 +1,134 @@
+{
+    "id": "fe7e156f-5cf7-41a3-b3bf-ec25eade88e4",
+    "task_name": "scarfbench-compile/cart-jakarta-to-quarkus",
+    "trial_name": "cart-jakarta-to-quarkus__SwrN3Le",
+    "trial_uri": "file:///kaggle/working/trials/cart-jakarta-to-quarkus__SwrN3Le",
+    "task_id": {
+        "path": "/app/dataset/scarfbench/cart-jakarta-to-quarkus"
+    },
+    "source": null,
+    "task_checksum": "b1bd2de3e6d2bfdaf4e6a28f93e285dc6b69025bf2ab907d927daccc52c24409",
+    "config": {
+        "task": {
+            "path": "/app/dataset/scarfbench/cart-jakarta-to-quarkus",
+            "git_url": null,
+            "git_commit_id": null,
+            "name": null,
+            "ref": null,
+            "overwrite": false,
+            "download_dir": null,
+            "source": null
+        },
+        "trial_name": "cart-jakarta-to-quarkus__SwrN3Le",
+        "trials_dir": "trials",
+        "install_only": false,
+        "timeout_multiplier": 1.0,
+        "agent_timeout_multiplier": null,
+        "verifier_timeout_multiplier": null,
+        "agent_setup_timeout_multiplier": null,
+        "environment_build_timeout_multiplier": null,
+        "agent": {
+            "name": "opencode",
+            "import_path": null,
+            "model_name": "openai/zai/glm-5",
+            "n_concurrent": null,
+            "concurrency_group": null,
+            "skills": [],
+            "override_timeout_sec": null,
+            "override_setup_timeout_sec": null,
+            "max_timeout_sec": null,
+            "extra_allowed_hosts": [],
+            "kwargs": {
+                "framework_from": "Jakarta EE",
+                "framework_to": "Quarkus"
+            },
+            "env": {
+                "ANTHROPIC_API_KEY": "${ANTHROPIC_API_KEY}",
+                "ANTHROPIC_BASE_URL": "http://host.docker.internal:8787/anthropic",
+                "OPENAI_API_KEY": "${OPENAI_API_KEY}",
+                "OPENAI_BASE_URL": "http://host.docker.internal:8787/openapi",
+                "MODEL_PROXY_URL": "https://mp-staging.kaggle.net/models",
+                "MODEL_PROXY_API_KEY": "${MODEL_PROXY_API_KEY}",
+                "LLM_DEFAULT": "zai/glm-5"
+            },
+            "mcp_servers": []
+        },
+        "environment": {
+            "type": "docker",
+            "import_path": null,
+            "force_build": false,
+            "delete": true,
+            "cpu_enforcement_policy": "auto",
+            "memory_enforcement_policy": "auto",
+            "override_cpus": null,
+            "override_memory_mb": null,
+            "override_storage_mb": null,
+            "override_gpus": null,
+            "override_tpu": null,
+            "mounts": null,
+            "extra_docker_compose": [
+                "/tmp/shim-hosts-4bpud8rd.yaml"
+            ],
+            "env": {},
+            "kwargs": {},
+            "extra_allowed_hosts": []
+        },
+        "verifier": {
+            "override_timeout_sec": 600.0,
+            "max_timeout_sec": null,
+            "env": {},
+            "disable": false
+        },
+        "artifacts": [],
+        "extra_instruction_paths": [],
+        "job_id": null
+    },
+    "agent_info": {
+        "name": "opencode",
+        "version": "1.17.15",
+        "model_info": {
+            "name": "zai/glm-5",
+            "provider": "openai"
+        }
+    },
+    "agent_result": {
+        "n_input_tokens": 7058,
+        "n_cache_tokens": 128,
+        "n_output_tokens": 145,
+        "cost_usd": null,
+        "rollout_details": null,
+        "metadata": null
+    },
+    "verifier_result": {
+        "rewards": {
+            "compile": 1,
+            "deploy": 0,
+            "health": 0
+        }
+    },
+    "exception_info": {
+        "exception_type": "AgentTimeoutError",
+        "exception_message": "Agent execution timed out after 4500.0 seconds",
+        "exception_traceback": "Traceback (most recent call last):\n  File \"/usr/lib/python3.12/asyncio/tasks.py\", line 520, in wait_for\n    return await fut\n           ^^^^^^^^^\n  File \"/usr/local/lib/python3.12/dist-packages/harbor/agents/installed/base.py\", line 60, in wrapper\n    return await fn(self, instruction, *args, **kwargs)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/dist-packages/harbor/agents/installed/opencode.py\", line 548, in run\n    await self.exec_as_agent(\n  File \"/usr/local/lib/python3.12/dist-packages/harbor/agents/installed/base.py\", line 418, in exec_as_agent\n    return await self._exec(\n           ^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/dist-packages/harbor/agents/installed/base.py\", line 369, in _exec\n    result = await environment.exec(\n             ^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/dist-packages/harbor/environments/docker/docker.py\", line 1022, in exec\n    return await self._compose_exec(\n           ^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/dist-packages/harbor/environments/docker/docker.py\", line 1099, in _compose_exec\n    return await self._run_docker_compose_command(\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/dist-packages/harbor/environments/docker/docker.py\", line 615, in _run_docker_compose_command\n    result = await self._collect_buffered_output(\n             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/dist-packages/harbor/environments/docker/docker.py\", line 645, in _collect_buffered_output\n    stdout_bytes, stderr_bytes = await process.communicate(input=stdin_data)\n                                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/lib/python3.12/asyncio/subprocess.py\", line 201, in communicate\n    stdin, stdout, stderr = await tasks.gather(stdin, stdout, stderr)\n                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/lib/python3.12/asyncio/tasks.py\", line 385, in __wakeup\n    future.result()\n  File \"/usr/lib/python3.12/asyncio/tasks.py\", line 316, in __step_run_and_handle_result\n    result = coro.throw(exc)\n             ^^^^^^^^^^^^^^^\n  File \"/usr/lib/python3.12/asyncio/subprocess.py\", line 181, in _read_stream\n    output = await stream.read()\n             ^^^^^^^^^^^^^^^^^^^\n  File \"/usr/lib/python3.12/asyncio/streams.py\", line 706, in read\n    block = await self.read(self._limit)\n            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/lib/python3.12/asyncio/streams.py\", line 713, in read\n    await self._wait_for_data('read')\n  File \"/usr/lib/python3.12/asyncio/streams.py\", line 545, in _wait_for_data\n    await self._waiter\n  File \"/usr/lib/python3.12/asyncio/futures.py\", line 287, in __await__\n    yield self  # This tells Task to wait for completion.\n    ^^^^^^^^^^\n  File \"/usr/lib/python3.12/asyncio/tasks.py\", line 385, in __wakeup\n    future.result()\n  File \"/usr/lib/python3.12/asyncio/futures.py\", line 198, in result\n    raise exc\nasyncio.exceptions.CancelledError\n\nThe above exception was the direct cause of the following exception:\n\nTraceback (most recent call last):\n  File \"/usr/local/lib/python3.12/dist-packages/harbor/trial/trial.py\", line 427, in _run_agent_phase\n    await asyncio.wait_for(\n  File \"/usr/lib/python3.12/asyncio/tasks.py\", line 519, in wait_for\n    async with timeouts.timeout(timeout):\n  File \"/usr/lib/python3.12/asyncio/timeouts.py\", line 115, in __aexit__\n    raise TimeoutError from exc_val\nTimeoutError\n\nThe above exception was the direct cause of the following exception:\n\nTraceback (most recent call last):\n  File \"/usr/local/lib/python3.12/dist-packages/harbor/trial/single_step.py\", line 71, in _run_agent\n    await self._run_agent_phase(\n  File \"/usr/local/lib/python3.12/dist-packages/harbor/trial/trial.py\", line 436, in _run_agent_phase\n    raise AgentTimeoutError(\nharbor.trial.errors.AgentTimeoutError: Agent execution timed out after 4500.0 seconds\n",
+        "occurred_at": "2026-07-08T02:15:30.523032"
+    },
+    "started_at": "2026-07-08T00:59:45.144680Z",
+    "finished_at": "2026-07-08T02:16:16.797654Z",
+    "environment_setup": {
+        "started_at": "2026-07-08T00:59:45.162536Z",
+        "finished_at": "2026-07-08T00:59:53.125689Z"
+    },
+    "agent_setup": {
+        "started_at": "2026-07-08T00:59:53.125891Z",
+        "finished_at": "2026-07-08T01:00:30.363958Z"
+    },
+    "agent_execution": {
+        "started_at": "2026-07-08T01:00:30.364757Z",
+        "finished_at": "2026-07-08T02:15:30.475198Z"
+    },
+    "verifier": {
+        "started_at": "2026-07-08T02:15:31.417318Z",
+        "finished_at": "2026-07-08T02:16:05.823195Z"
+    },
+    "step_results": null
+}
