@@ -66,18 +66,50 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# Kaggle Model Proxy streaming fix
+# Model-Proxy interposer (proxy_shim.py)
 #
-# The Kaggle Model Proxy returns chat.completion.chunk objects missing the
-# ``choices`` field.  OpenCode-based agents handle this automatically by
-# injecting a streaming proxy into the task container at runtime.  Other
-# agents (Claude Code, Aider, etc.) use different API protocols and are
-# unaffected.
+# Works around several proxy/agent quirks without waiting on upstream fixes
+# All agents that need it point their base URL at the shim;
+# it applies a per-path transform and forwards the rest.
+#   - /anthropic: hoist an in-array role:system message to the top-level
+#     ``system`` field, and strip integer schema keywords, so Claude Code's
+#     requests stop 400ing.
+#   - /openapi:  re-inject the provider prefix codex strips from the model;
+#     capture/restore the gemini ``thought_signature`` the proxy smuggles into
+#     tool-call arguments (which OpenAI-protocol agents drop, causing a 400 on
+#     the next tool turn); and, on /chat/completions, de-stream upstream to
+#     re-emit ``choices``-bearing SSE chunks (opencode's Zod schema needs them)
+#     and floor max_tokens so thinking models don't return empty completions.
 #
-# NOTE: The streaming proxy runs INSIDE the task container (not here in the
-# outer DinD container) because the agent runs in the inner container and
-# 127.0.0.1 is not shared between the two.
+# The shim binds 0.0.0.0:$SHIM_PORT in THIS (outer) container.  The agent runs
+# in the inner task container and reaches the shim via the docker bridge
+# gateway; evaluate.py points that agent's base URL at host.docker.internal
+# and adds a compose override mapping host.docker.internal -> host-gateway on
+# the task container.  Disable with USE_PROXY_SHIM=0.
 # ---------------------------------------------------------------------------
+export SHIM_PORT="${SHIM_PORT:-8787}"
+if [ "${USE_PROXY_SHIM:-1}" != "0" ] && [ -n "${MODEL_PROXY_URL:-}" ]; then
+    export SHIM_FULL_MODEL="${SHIM_FULL_MODEL:-${LLM_DEFAULT:-google/gemini-3-flash-preview}}"
+    echo "[entrypoint] Starting proxy_shim on 0.0.0.0:$SHIM_PORT (full model: $SHIM_FULL_MODEL)..."
+    PYTHONUNBUFFERED=1 python3 /app/proxy_shim.py &>/var/log/proxy_shim.log &
+
+    # Wait for the shim's /healthz (up to 15s).
+    shim_ready=0
+    for i in $(seq 1 30); do
+        if curl -fsS "http://127.0.0.1:$SHIM_PORT/healthz" &>/dev/null; then
+            echo "[entrypoint] proxy_shim is ready."
+            shim_ready=1
+            break
+        fi
+        sleep 0.5
+    done
+    if [ "$shim_ready" != "1" ]; then
+        echo "[entrypoint] WARNING: proxy_shim did not become ready; agents will" >&2
+        echo "[entrypoint] fall back to the proxy directly. Shim log:" >&2
+        cat /var/log/proxy_shim.log >&2 || true
+        export USE_PROXY_SHIM=0
+    fi
+fi
 
 # ---------------------------------------------------------------------------
 # Run the evaluation script.

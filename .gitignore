@@ -1,1 +1,9 @@
 .env
+docker-graph/
+__pycache__/
+.venv/
+dist/
+build/
+.claude/
+scarfbench_kaggle.egg-info/
+knowledge/
