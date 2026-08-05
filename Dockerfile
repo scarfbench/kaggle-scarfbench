@@ -91,10 +91,6 @@ COPY entrypoint.sh /app/entrypoint.sh
 COPY evaluate.py /app/evaluate.py
 COPY proxy_shim.py /app/proxy_shim.py
 
-# Vendored opencode-skills-v3 agent (dropped from the harbor-0.15.0 wheel).
-# Selected at runtime via AGENT_IMPORT_PATH=skills_agent.opencode_skills_v3:OpenCodeSkillsV3.
-COPY skills_agent/ /app/skills_agent/
-
 # Install the kaggle CLI (used at runtime to download the scarfbench dataset).
 RUN pip install kaggle
 

@@ -1,0 +1,20 @@
+{
+  "slug": "scarfbench",
+  "definition": {
+    "dockerImage": {
+      "dockerImageUrl": "quay.io/bridgetmcginn9/scarfbench:v1",
+      "description": "ScarfBench Docker benchmark",
+      "title": "ScarfBench",
+      "envVariables": [
+        {
+          "key": "TASK_IDENTIFIER",
+          "value": "cart-jakarta-to-quarkus"
+        },
+        {
+          "key": "AGENT_NAME",
+          "value": "opencode"
+        }
+      ]
+    }
+  }
+}

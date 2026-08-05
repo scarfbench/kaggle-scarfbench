@@ -1,0 +1,15 @@
+.env
+docker-graph/
+__pycache__/
+.venv/
+dist/
+build/
+.claude/
+scarfbench_kaggle.egg-info/
+knowledge/
+example_runs/
+outputs/
+skills_agent/
+.gitignore
+.git/
+.DS_Store

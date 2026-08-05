@@ -7,3 +7,7 @@ build/
 .claude/
 scarfbench_kaggle.egg-info/
 knowledge/
+example_runs/
+outputs/
+skills_agent/
+.DS_Store

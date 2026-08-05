@@ -400,21 +400,18 @@ def _print_model_proxy_log() -> None:
 def _rewards_to_score(rewards: dict[str, float | int] | None) -> float:
     """Convert verifier rewards dict to a single 0-1 score.
 
-    Scarfbench rewards have keys: compile, deploy, tests_passed, tests_total.
-    We compute: (compile * 0.3 + deploy * 0.3 + test_fraction * 0.4)
-    where test_fraction = tests_passed / max(tests_total, 1).
+    The scarfbench verifier emits three equally-weighted signals:
+    ``compile``, ``deploy``, and ``health`` (each 0 or 1).  The score is their
+    mean, so a fully clean run (all three = 1) scores 1.0.
     """
     if rewards is None:
         return 0.0
 
     compile_score = float(rewards.get("compile", 0))
     deploy_score = float(rewards.get("deploy", 0))
-    tests_passed = float(rewards.get("tests_passed", 0))
-    tests_total = float(rewards.get("tests_total", 0))
+    health_score = float(rewards.get("health", 0))
 
-    test_fraction = tests_passed / max(tests_total, 1)
-
-    return compile_score * 0.3 + deploy_score * 0.3 + test_fraction * 0.4
+    return (compile_score + deploy_score + health_score) / 3.0
 
 
 # ---------------------------------------------------------------------------
@@ -639,6 +636,14 @@ if __name__ == "__main__":
     print(f"[evaluate] Running scarfbench task: {TASK_IDENTIFIER}", flush=True)
 
     try:
+        # Both store_task (*.task.json) and Task.run() (*.run.json) write to the
+        # CURRENT working directory.  chdir into the mounted output dir here,
+        # BEFORE store_task — otherwise the task file lands in /app (the Docker
+        # WORKDIR, unmounted) and is lost on teardown, while only the run file,
+        # written after scarfbench_task's own chdir, survives.
+        if os.path.isdir("/kaggle/working"):
+            os.chdir("/kaggle/working")
+
         # The kaggle-benchmarks SDK's Task.run() only writes the .run.json
         # file.  We must explicitly store the task definition to produce the
         # required .task.json file as well.

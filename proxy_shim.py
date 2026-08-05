@@ -40,6 +40,7 @@ import json
 import os
 import ssl
 import sys
+import time
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError, URLError
@@ -73,6 +74,16 @@ ANTHROPIC_TRANSLATE = os.environ.get("ANTHROPIC_TRANSLATE", "0") == "1"
 # proxy 403s with "max estimated cost exceeds quota".  Port of streaming_proxy.mjs.
 MIN_MAX_TOKENS = int(os.environ.get("MIN_MAX_TOKENS", "32768"))
 
+# Per-request access logging.  ON by default: with --format=json the agent
+# buffers all output until the run ends, and the proxy can silently 429/backoff
+# ("experiencing heavy load") for minutes, which looks identical to a hang.
+# Logging method/path/upstream-status/latency makes a rate-limited or erroring
+# run obvious in the shim log.  On non-2xx we also log a short body snippet so
+# the reason (rate_limit_error, quota, convert failure) is visible.  Set
+# SHIM_ACCESS_LOG=0 to silence.
+SHIM_ACCESS_LOG = os.environ.get("SHIM_ACCESS_LOG", "1") != "0"
+_ERR_SNIPPET_LEN = 300
+
 # Hop-by-hop headers must not be forwarded (RFC 7230 §6.1).  We also drop
 # Host/Content-Length so urllib recomputes them for the upstream request, and
 # the client's own credential headers so we can substitute the proxy key.
@@ -98,6 +109,32 @@ _DROP_RESPONSE_HEADERS = _HOP_BY_HOP | {"content-length", "content-encoding"}
 
 def _log(msg: str) -> None:
     print(f"[proxy_shim] {msg}", file=sys.stderr, flush=True)
+
+
+def _access_log(
+    method: str,
+    path: str,
+    status: int,
+    started: float,
+    err_body: bytes | None = None,
+) -> None:
+    """Log one forwarded request: method, path, upstream status, latency.
+
+    On a non-2xx status include a short snippet of the upstream body so the
+    reason (e.g. ``rate_limit_error``, quota, convert failure) is visible
+    without turning on full DEBUG.  No-op when SHIM_ACCESS_LOG=0.
+    """
+    if not SHIM_ACCESS_LOG:
+        return
+    ms = (time.monotonic() - started) * 1000.0
+    # Drop the query string (may carry keys) and keep the routing path.
+    clean_path = path.split("?", 1)[0]
+    line = f"{method} {clean_path} -> {status} ({ms:.0f}ms)"
+    if err_body and not (200 <= status < 300):
+        snippet = err_body[:_ERR_SNIPPET_LEN].decode("utf-8", "replace")
+        snippet = " ".join(snippet.split())  # collapse whitespace/newlines
+        line += f" body={snippet}"
+    _log(line)
 
 
 def _build_ssl_context() -> ssl.SSLContext:
@@ -876,6 +913,23 @@ class ShimHandler(BaseHTTPRequestHandler):
         # /openapi and everything else use Bearer auth.
         return {"Authorization": f"Bearer {MODEL_PROXY_API_KEY}"}
 
+    def _log_access(self, status: int, err_body: bytes | None = None) -> None:
+        """Emit an access-log line for the in-flight request, once.
+
+        Reads the (method, path, start-time) stashed by the forward path and
+        guards against double-logging when several terminal points could fire.
+        """
+        if getattr(self, "_access_logged", False):
+            return
+        self._access_logged = True
+        _access_log(
+            getattr(self, "_req_method", self.command),
+            getattr(self, "_req_path", self.path),
+            status,
+            getattr(self, "_req_started", time.monotonic()),
+            err_body,
+        )
+
     def _forward(self) -> None:
         if not MODEL_PROXY_URL:
             self._send_plain(502, "proxy_shim: MODEL_PROXY_URL not configured")
@@ -883,6 +937,11 @@ class ShimHandler(BaseHTTPRequestHandler):
 
         path = self.path
         raw = self._read_body()
+
+        self._req_started = time.monotonic()
+        self._req_method = self.command
+        self._req_path = path
+        self._access_logged = False
 
         # Claude Code fix: translate /anthropic/v1/messages to the working
         # /openapi/chat/completions path and rebuild the Anthropic response.
@@ -923,11 +982,20 @@ class ShimHandler(BaseHTTPRequestHandler):
                 req, timeout=600, context=_SSL_CONTEXT
             )
         except HTTPError as exc:
-            # Upstream returned a non-2xx: relay its status + body faithfully.
-            self._relay_response(exc)
+            # Upstream returned a non-2xx: read the error body once so we can
+            # log its reason (rate_limit_error, quota, ...) and relay it.  Error
+            # bodies aren't SSE, so a buffered _send_bytes is fine here.
+            status = getattr(exc, "code", 502) or 502
+            try:
+                err_body = exc.read()
+            except Exception:  # noqa: BLE001
+                err_body = b""
+            self._log_access(status, err_body)
+            self._send_bytes(status, exc.headers.get("Content-Type"), err_body)
             return
         except URLError as exc:
             _log(f"upstream connection error for {url}: {exc!r}")
+            self._log_access(502)
             self._send_plain(502, f"proxy_shim upstream error: {exc}")
             return
 
@@ -935,6 +1003,7 @@ class ShimHandler(BaseHTTPRequestHandler):
             self._relay_chat_completions(upstream, client_wanted_stream)
         else:
             # Everything else (including /openapi/responses) is relayed verbatim.
+            self._log_access(getattr(upstream, "status", None) or upstream.getcode())
             self._relay_response(upstream)
 
     def _forward_anthropic_translated(self, raw: bytes) -> None:
@@ -991,6 +1060,8 @@ class ShimHandler(BaseHTTPRequestHandler):
                 upstream.close()
             except Exception:
                 pass
+
+        self._log_access(getattr(upstream, "status", None) or upstream.getcode())
 
         try:
             resp_json = json.loads(body_bytes)
@@ -1055,6 +1126,7 @@ class ShimHandler(BaseHTTPRequestHandler):
         except Exception:
             body_bytes = b""
         status = getattr(exc, "code", 502) or 502
+        self._log_access(status, body_bytes)
         self._send_bytes(status, "application/json", body_bytes or b"{}")
 
     def _relay_chat_completions(self, resp, client_wanted_stream: bool) -> None:
@@ -1070,6 +1142,7 @@ class ShimHandler(BaseHTTPRequestHandler):
             body_bytes = resp.read()
         except Exception as exc:  # noqa: BLE001
             _log(f"error reading chat/completions upstream: {exc!r}")
+            self._log_access(502)
             self._send_plain(502, f"proxy_shim upstream read error: {exc}")
             return
         finally:
@@ -1077,6 +1150,8 @@ class ShimHandler(BaseHTTPRequestHandler):
                 resp.close()
             except Exception:
                 pass
+
+        self._log_access(status, body_bytes)
 
         # Non-200 or unparseable: relay verbatim (preserve upstream error body).
         if status != 200:
@@ -1133,6 +1208,9 @@ class ShimHandler(BaseHTTPRequestHandler):
         is unknown when streaming.
         """
         status = getattr(resp, "status", None) or resp.getcode()
+        # Guarded: the main forward path logs before calling us, so this only
+        # fires for callers that don't (e.g. the anthropic verbatim fallback).
+        self._log_access(status)
         self.send_response(status)
 
         headers = resp.headers
